@@ -1,0 +1,13 @@
+{
+  "type": "plugin",
+  "stage": "alpha",
+  "domain": "itunes_sync",
+  "name": "iTunes Sync",
+  "description": "Keep play counts, last played and date added in sync with an iTunes for Windows library file.",
+  "codeowners": ["@omegus100"],
+  "requirements": [],
+  "documentation": "https://github.com/omegus100/ma-server/tree/itunes-sync/music_assistant/providers/itunes_sync",
+  "multi_instance": false,
+  "builtin": false,
+  "icon": "music-box-multiple"
+}

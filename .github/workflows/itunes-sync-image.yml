@@ -1,0 +1,92 @@
+name: Build iTunes Sync image
+
+# Builds this fork's server image (the 2.11.1 release plus the iTunes Sync plugin) and pushes it
+# to ghcr.io/<owner>/ma-server.
+
+on:
+  push:
+    branches:
+      - itunes-sync-2.11.1
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Platforms to build (comma separated)"
+        default: "linux/amd64"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: itunes-sync-image
+  cancel-in-progress: true
+
+env:
+  MASS_VERSION: "2.11.1.post1"
+
+jobs:
+  build:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Build wheel
+        run: |
+          python3 -m pip install build tomli tomli-w
+          python3 - <<'EOF'
+          import os
+          import tomli
+          import tomli_w
+
+          with open("pyproject.toml", "rb") as file:
+              pyproject = tomli.load(file)
+          pyproject["project"]["version"] = os.environ["MASS_VERSION"]
+          with open("pyproject.toml", "wb") as file:
+              tomli_w.dump(pyproject, file)
+          EOF
+          python3 -m build --wheel
+          ls -l dist
+          echo "WHEEL_SHA256=$(sha256sum dist/*.whl | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Set up QEMU
+        if: contains(inputs.platforms, 'arm64')
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ inputs.platforms || 'linux/amd64' }}
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/ma-server:latest
+            ghcr.io/${{ github.repository_owner }}/ma-server:${{ env.MASS_VERSION }}
+          build-args: |
+            MASS_VERSION=${{ env.MASS_VERSION }}
+            MASS_REVISION=${{ github.sha }}
+            MASS_WHEEL_SHA256=${{ env.WHEEL_SHA256 }}
+          labels: |
+            org.opencontainers.image.version=${{ env.MASS_VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
