@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import zlib
 from dataclasses import dataclass, field
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
@@ -27,7 +27,6 @@ STRING_RECORD = b"mhoh"
 OFFSET_PLAY_COUNT = 76
 OFFSET_LAST_PLAYED = 100
 OFFSET_DATE_ADDED = 120
-OFFSET_PERSISTENT_ID = 32
 MIN_TRACK_HEADER = OFFSET_DATE_ADDED + 4
 MAX_TRACK_HEADER = 4096
 # string record types
@@ -52,16 +51,10 @@ class ItlTrack:
     artist: str
     album: str
     album_artist: str
-    persistent_id: str
     play_count: int
     last_played: int | None
     date_added: int | None
     record_offsets: list[int] = field(default_factory=list)
-
-    @property
-    def path_parts(self) -> tuple[str, ...]:
-        """Return the parts of the file location, lowercased, for matching by path."""
-        return tuple(part.lower() for part in PureWindowsPath(self.location).parts)
 
 
 class ItlLibrary:
@@ -140,7 +133,6 @@ class ItlLibrary:
                 artist=strings.get(STRING_ARTIST, ""),
                 album=strings.get(STRING_ALBUM, ""),
                 album_artist=strings.get(STRING_ALBUM_ARTIST, ""),
-                persistent_id=record[OFFSET_PERSISTENT_ID : OFFSET_PERSISTENT_ID + 8][::-1].hex(),
                 play_count=_read_uint32(record, OFFSET_PLAY_COUNT),
                 last_played=self._to_utc(_read_uint32(record, OFFSET_LAST_PLAYED)),
                 date_added=self._to_utc(_read_uint32(record, OFFSET_DATE_ADDED)),

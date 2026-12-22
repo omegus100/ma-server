@@ -7,16 +7,18 @@ import json
 import os
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
+from music_assistant_models.auth import Scope
+from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
     ConfigValueOption,
 )
-from music_assistant_models.enums import ConfigEntryType
+from music_assistant_models.enums import ConfigEntryType, MediaType
 from music_assistant_models.errors import ActionUnavailable
 
 from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS, DB_TABLE_TRACKS
@@ -24,6 +26,7 @@ from music_assistant.helpers.datetime import get_timezone, host_timezone_name
 from music_assistant.models.plugin import PluginProvider
 
 from .itl import ItlFormatError, ItlLibrary
+from .lifetime import get_top_items, get_track_play_counts
 from .sync import (
     STATE_VERSION,
     TrackSyncState,
@@ -34,22 +37,22 @@ from .sync import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.enums import ProviderFeature
     from music_assistant_models.provider import ProviderManifest
+    from music_assistant_models.statistics import TopItemResult
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
 CONF_ITL_PATH = "itl_path"
 CONF_SYNC_MODE = "sync_mode"
-CONF_SYNC_INTERVAL = "sync_interval"
-CONF_ITUNES_TIMEZONE = "itunes_timezone"
 CONF_ACTION_SYNC_NOW = "sync_now"
 SYNC_MODE_READ_ONLY = "read_only"
 SYNC_MODE_TWO_WAY = "two_way"
 DEFAULT_ITL_PATH = "/itunes/iTunes Library.itl"
-DEFAULT_SYNC_INTERVAL = 30
 FIRST_SYNC_DELAY = 120
 # the library file must be unchanged this long before we write to it (iTunes may be saving)
 WRITE_QUIET_SECONDS = 120
@@ -87,7 +90,6 @@ class SyncSummary:
     itunes_updates: int = 0
     itunes_written: bool = False
     itunes_write_skipped_reason: str | None = None
-    notes: list[str] = field(default_factory=list)
 
 
 class ITunesSyncProvider(PluginProvider):
@@ -95,6 +97,7 @@ class ITunesSyncProvider(PluginProvider):
 
     _sync_lock: asyncio.Lock
     _state_path: Path
+    _unregister_commands: list[Callable[[], None]]
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -116,19 +119,6 @@ class ITunesSyncProvider(PluginProvider):
                 required=True,
             ),
             ConfigEntry(
-                key=CONF_SYNC_INTERVAL,
-                type=ConfigEntryType.INTEGER,
-                default_value=DEFAULT_SYNC_INTERVAL,
-                range=(5, 1440),
-                required=True,
-            ),
-            ConfigEntry(
-                key=CONF_ITUNES_TIMEZONE,
-                type=ConfigEntryType.STRING,
-                default_value=host_timezone_name(),
-                advanced=True,
-            ),
-            ConfigEntry(
                 key=CONF_ACTION_SYNC_NOW,
                 type=ConfigEntryType.ACTION,
                 action=CONF_ACTION_SYNC_NOW,
@@ -142,17 +132,57 @@ class ITunesSyncProvider(PluginProvider):
         state_dir = Path(self.mass.storage_path) / "itunes_sync"
         await asyncio.to_thread(state_dir.mkdir, parents=True, exist_ok=True)
         self._state_path = state_dir / f"{self.instance_id}.json"
+        self._unregister_commands = []
 
     async def loaded_in_mass(self) -> None:
-        """Schedule the first sync once the library has settled after startup."""
+        """Register the lifetime play count commands and schedule the first sync."""
         await super().loaded_in_mass()
-        self._schedule_sync(FIRST_SYNC_DELAY)
+        self._unregister_commands = [
+            self.mass.register_api_command(
+                "itunes_sync/play_counts",
+                self.get_play_counts,
+                required_scope=Scope.LIBRARY_READ,
+            ),
+            self.mass.register_api_command(
+                "itunes_sync/top_items",
+                self.get_lifetime_top_items,
+                required_scope=Scope.LIBRARY_READ,
+            ),
+        ]
+        self.mass.tasks.register_scheduled_task(
+            task_id=self._sync_task_id,
+            name="iTunes sync",
+            handler=self.sync,
+            schedule=TaskSchedule.hourly(),
+            initial_delay=FIRST_SYNC_DELAY,
+        )
 
     async def unload(self, is_removed: bool = False) -> None:
-        """Stop the scheduled syncs."""
-        self.mass.cancel_timer(self._sync_task_id)
-        self.mass.cancel_task(self._sync_task_id)
+        """Stop the scheduled syncs and remove the commands of this plugin."""
+        self.mass.tasks.unregister_scheduled_task(self._sync_task_id)
+        for unregister in self._unregister_commands:
+            unregister()
+        self._unregister_commands = []
         await super().unload(is_removed)
+
+    async def get_play_counts(self, item_ids: list[str]) -> dict[str, int]:
+        """
+        Return the lifetime play count of the given library tracks.
+
+        :param item_ids: Library ids of the tracks.
+        """
+        return await get_track_play_counts(self.mass.music.database, item_ids)
+
+    async def get_lifetime_top_items(
+        self, media_type: MediaType, limit: int = 50
+    ) -> list[TopItemResult]:
+        """
+        Return the most played library items of all time, plays from iTunes included.
+
+        :param media_type: Track, album or artist.
+        :param limit: Maximum number of items to return.
+        """
+        return await get_top_items(self.mass.music.database, MediaType(media_type), limit)
 
     async def handle_config_action(
         self, action: str
@@ -183,9 +213,8 @@ class ITunesSyncProvider(PluginProvider):
         """Run one sync; callers hold the sync lock."""
         summary = SyncSummary()
         itl_path = Path(str(self.config.get_value(CONF_ITL_PATH)))
-        timezone = get_timezone(
-            str(self.config.get_value(CONF_ITUNES_TIMEZONE) or host_timezone_name())
-        )
+        # iTunes stores local times: the container runs in the same time zone (TZ)
+        timezone = get_timezone(host_timezone_name())
         two_way = self.config.get_value(CONF_SYNC_MODE) == SYNC_MODE_TWO_WAY
 
         stat_before = await asyncio.to_thread(itl_path.stat)
@@ -258,24 +287,10 @@ class ITunesSyncProvider(PluginProvider):
         self.logger.info(self._describe(summary))
         return summary
 
-    def _schedule_sync(self, delay: float) -> None:
-        """Run a sync after the given delay, then keep syncing at the configured interval."""
-        self.mass.call_later(delay, self._run_scheduled_sync, task_id=self._sync_task_id)
-
     @property
     def _sync_task_id(self) -> str:
         """Return the id of the scheduled sync task of this instance."""
         return f"itunes_sync_{self.instance_id}"
-
-    async def _run_scheduled_sync(self) -> None:
-        """Run a scheduled sync and plan the next one."""
-        try:
-            await self.sync()
-        except (OSError, ItlFormatError) as err:
-            self.logger.warning("iTunes sync failed: %s", err)
-        finally:
-            interval = int(str(self.config.get_value(CONF_SYNC_INTERVAL) or DEFAULT_SYNC_INTERVAL))
-            self._schedule_sync(interval * 60)
 
     async def _get_library_rows(self) -> list[LibraryTrackRow]:
         """Return the play statistics of every library track that comes from a local file."""

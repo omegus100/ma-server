@@ -11,7 +11,6 @@ from music_assistant.providers.itunes_sync.itl import (
     MAC_EPOCH,
     OFFSET_DATE_ADDED,
     OFFSET_LAST_PLAYED,
-    OFFSET_PERSISTENT_ID,
     OFFSET_PLAY_COUNT,
     STRING_ALBUM,
     STRING_ARTIST,
@@ -46,11 +45,9 @@ def build_library_bytes(tracks: list[FakeTrack], version: str = "12.13.12.3") ->
     :param version: The iTunes version to write in the header.
     """
     body = bytearray(b"hdsm" + bytes(60))
-    persistent_id = 1
     for track in tracks:
         for _copy in range(track.copies):
-            body += _track_record(track, persistent_id)
-            persistent_id += 1
+            body += _track_record(track)
     header = bytearray(HEADER_LENGTH)
     header[0:4] = ITL_MAGIC
     header[4:8] = HEADER_LENGTH.to_bytes(4, "big")
@@ -60,7 +57,7 @@ def build_library_bytes(tracks: list[FakeTrack], version: str = "12.13.12.3") ->
     return library.to_bytes()
 
 
-def _track_record(track: FakeTrack, persistent_id: int) -> bytes:
+def _track_record(track: FakeTrack) -> bytes:
     """Return a track record with its string records."""
     strings = b"".join(
         _string_record(string_type, value)
@@ -75,7 +72,6 @@ def _track_record(track: FakeTrack, persistent_id: int) -> bytes:
     header[0:4] = b"mith"
     header[4:8] = TRACK_HEADER_LENGTH.to_bytes(4, "little")
     header[8:12] = (TRACK_HEADER_LENGTH + len(strings)).to_bytes(4, "little")
-    header[OFFSET_PERSISTENT_ID : OFFSET_PERSISTENT_ID + 8] = persistent_id.to_bytes(8, "little")
     header[OFFSET_PLAY_COUNT : OFFSET_PLAY_COUNT + 4] = track.play_count.to_bytes(4, "little")
     for offset, moment in (
         (OFFSET_LAST_PLAYED, track.last_played_local),

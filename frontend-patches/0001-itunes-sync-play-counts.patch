@@ -1,0 +1,302 @@
+diff --git a/src/components/ListviewItem.vue b/src/components/ListviewItem.vue
+index 949e2f1..e9b099f 100644
+--- a/src/components/ListviewItem.vue
++++ b/src/components/ListviewItem.vue
+@@ -259,6 +259,16 @@
+         </v-tooltip>
+       </v-img>
+
++      <!-- lifetime play count (iTunes Sync) -->
++      <span
++        v-if="showDuration && playCount && !$vuetify.display.mobile"
++        class="ml-4 text-sm whitespace-nowrap tabular-nums opacity-70"
++        :title="playCountLabel"
++        :aria-label="playCountLabel"
++      >
++        {{ playCount }}
++      </span>
++
+       <!-- track duration -->
+       <span
+         v-if="
+@@ -342,6 +352,10 @@ import NowPlayingBadge from "@/components/NowPlayingBadge.vue";
+ import { podcastEpisodeNumber } from "@/components/podcast/podcastEpisodeData";
+ import { clickPlaysItem } from "@/composables/clickActions";
+ import { getEventPosition } from "@/composables/useHoldToOpenMenu";
++import {
++  getPlayCount,
++  requestPlayCount,
++} from "@/composables/useLifetimePlayCounts";
+ import { useResolvingItems } from "@/composables/useResolvingItems";
+ import { isDark } from "@/composables/useThemePreference";
+ import { canHoldFavorite } from "@/helpers/favorites";
+@@ -378,7 +392,7 @@ import { getBreakpointValue } from "@/plugins/breakpoint";
+ import { $t } from "@/plugins/i18n";
+ import { useMediaQuery } from "@vueuse/core";
+ import { Check, ClockFading, Play } from "@lucide/vue";
+-import { computed, useId } from "vue";
++import { computed, useId, watchEffect } from "vue";
+ import { VTooltip } from "vuetify/components";
+ import MediaItemThumb from "./MediaItemThumb.vue";
+ import ProviderIcon from "./ProviderIcon.vue";
+@@ -508,6 +522,28 @@ const collabArtists = computed(() => {
+   );
+   return collab.map((a) => a.name).join(" | ");
+ });
++// lifetime play count of a library track, shown next to its duration
++const libraryTrackId = computed(() =>
++  compProps.item.media_type === MediaType.TRACK &&
++  compProps.item.provider === "library"
++    ? compProps.item.item_id
++    : undefined,
++);
++watchEffect(() => {
++  if (libraryTrackId.value) requestPlayCount(libraryTrackId.value);
++});
++const playCount = computed(() =>
++  libraryTrackId.value
++    ? getPlayCount(libraryTrackId.value) || undefined
++    : undefined,
++);
++const playCountLabel = computed(() =>
++  playCount.value
++    ? $t("statistics_plays", playCount.value, {
++        named: { count: playCount.value },
++      })
++    : undefined,
++);
+ const playedState = computed(() => getPlayedState(compProps.item));
+ // undefined while unplayed, when the played state shows nothing
+ const playedStateLabel = computed(() => {
+diff --git a/src/composables/useLifetimePlayCounts.ts b/src/composables/useLifetimePlayCounts.ts
+new file mode 100644
+index 0000000..bd63de2
+--- /dev/null
++++ b/src/composables/useLifetimePlayCounts.ts
+@@ -0,0 +1,59 @@
++import api from "@/plugins/api";
++import { reactive } from "vue";
++
++/**
++ * Lifetime play counts of library tracks (plays from iTunes included), as the
++ * iTunes Sync plugin of the server reports them. Rows ask for their count; the
++ * requests of one render are sent to the server together. A count older than
++ * the refresh interval is asked for again when its row is shown again, so new
++ * plays appear without reloading the page.
++ */
++
++const BATCH_DELAY_MS = 30;
++const BATCH_SIZE = 500;
++const REFRESH_AFTER_MS = 60_000;
++
++const playCounts = reactive(new Map<string, number>());
++const requestedAt = new Map<string, number>();
++let pending = new Set<string>();
++let timer: ReturnType<typeof setTimeout> | undefined;
++// false once the server answered that it has no iTunes Sync plugin loaded
++let available = true;
++
++async function flush() {
++  timer = undefined;
++  const ids = [...pending];
++  pending = new Set();
++  for (let start = 0; start < ids.length; start += BATCH_SIZE) {
++    try {
++      const result = await api.sendCommand<Record<string, number>>(
++        "itunes_sync/play_counts",
++        { item_ids: ids.slice(start, start + BATCH_SIZE) },
++        { suppressGlobalError: true },
++      );
++      for (const [itemId, count] of Object.entries(result ?? {})) {
++        playCounts.set(itemId, count);
++      }
++    } catch {
++      available = false;
++      return;
++    }
++  }
++}
++
++/** Ask for the lifetime play count of a library track; it fills in when known. */
++export function requestPlayCount(itemId: string) {
++  const now = Date.now();
++  const last = requestedAt.get(itemId);
++  if (!available || (last !== undefined && now - last < REFRESH_AFTER_MS)) {
++    return;
++  }
++  requestedAt.set(itemId, now);
++  pending.add(itemId);
++  timer ??= setTimeout(flush, BATCH_DELAY_MS);
++}
++
++/** The lifetime play count of a library track, or undefined while unknown. */
++export function getPlayCount(itemId: string): number | undefined {
++  return playCounts.get(itemId);
++}
+diff --git a/src/plugins/api/index.ts b/src/plugins/api/index.ts
+index 197a4f7..aa83dd2 100644
+--- a/src/plugins/api/index.ts
++++ b/src/plugins/api/index.ts
+@@ -184,6 +184,13 @@ export class ConnectionLostError extends Error {
+   }
+ }
+
++// media types the iTunes Sync plugin ranks by lifetime play count
++const LIFETIME_MEDIA_TYPES: MediaType[] = [
++  MediaType.TRACK,
++  MediaType.ALBUM,
++  MediaType.ARTIST,
++];
++
+ export class MusicAssistantApi {
+   private accountApi: AccountApi;
+   private statisticsApi: StatisticsApi;
+@@ -2221,6 +2228,19 @@ export class MusicAssistantApi {
+     limit = 50,
+     users?: StatisticsUsers,
+   ): Promise<StatisticsTopItemResult[]> {
++    // all time uses the lifetime play counts of the iTunes Sync plugin, which
++    // include the plays from iTunes; without the plugin the server's own history
++    if (period === "all_time" && LIFETIME_MEDIA_TYPES.includes(media_type)) {
++      try {
++        return await this.sendCommand<StatisticsTopItemResult[]>(
++          "itunes_sync/top_items",
++          { media_type, limit },
++          { suppressGlobalError: true },
++        );
++      } catch {
++        // the plugin is not loaded: fall back to the play history below
++      }
++    }
+     return this.statisticsApi.getTopItems(media_type, period, limit, users);
+   }
+
+diff --git a/tests/composables/useLifetimePlayCounts.test.ts b/tests/composables/useLifetimePlayCounts.test.ts
+new file mode 100644
+index 0000000..749fba9
+--- /dev/null
++++ b/tests/composables/useLifetimePlayCounts.test.ts
+@@ -0,0 +1,72 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const { apiMock } = vi.hoisted(() => ({
++  apiMock: { sendCommand: vi.fn() },
++}));
++
++vi.mock("@/plugins/api", () => ({ api: apiMock, default: apiMock }));
++
++// the counts live in module state: every test starts from a fresh module
++const loadModule = () => import("@/composables/useLifetimePlayCounts");
++
++describe("useLifetimePlayCounts", () => {
++  beforeEach(() => {
++    vi.resetModules();
++    vi.useFakeTimers();
++    apiMock.sendCommand.mockReset();
++  });
++
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it("asks for the counts of one render together and remembers them", async () => {
++    const { getPlayCount, requestPlayCount } = await loadModule();
++    apiMock.sendCommand.mockResolvedValue({ "1": 135, "2": 0 });
++
++    requestPlayCount("1");
++    requestPlayCount("2");
++    requestPlayCount("1");
++    await vi.advanceTimersByTimeAsync(100);
++
++    expect(apiMock.sendCommand).toHaveBeenCalledTimes(1);
++    expect(apiMock.sendCommand).toHaveBeenCalledWith(
++      "itunes_sync/play_counts",
++      { item_ids: ["1", "2"] },
++      { suppressGlobalError: true },
++    );
++    expect(getPlayCount("1")).toBe(135);
++    expect(getPlayCount("2")).toBe(0);
++  });
++
++  it("asks again for a count shown again after a minute", async () => {
++    const { getPlayCount, requestPlayCount } = await loadModule();
++    apiMock.sendCommand.mockResolvedValueOnce({ "1": 135 });
++    requestPlayCount("1");
++    await vi.advanceTimersByTimeAsync(100);
++
++    requestPlayCount("1");
++    await vi.advanceTimersByTimeAsync(100);
++    expect(apiMock.sendCommand).toHaveBeenCalledTimes(1);
++
++    apiMock.sendCommand.mockResolvedValueOnce({ "1": 136 });
++    await vi.advanceTimersByTimeAsync(60_000);
++    requestPlayCount("1");
++    await vi.advanceTimersByTimeAsync(100);
++    expect(apiMock.sendCommand).toHaveBeenCalledTimes(2);
++    expect(getPlayCount("1")).toBe(136);
++  });
++
++  it("stops asking once the server has no iTunes Sync plugin", async () => {
++    const { getPlayCount, requestPlayCount } = await loadModule();
++    apiMock.sendCommand.mockRejectedValue(new Error("Unknown command"));
++
++    requestPlayCount("1");
++    await vi.advanceTimersByTimeAsync(100);
++    requestPlayCount("3");
++    await vi.advanceTimersByTimeAsync(100);
++
++    expect(apiMock.sendCommand).toHaveBeenCalledTimes(1);
++    expect(getPlayCount("1")).toBeUndefined();
++  });
++});
+diff --git a/tests/plugins/api/index.test.ts b/tests/plugins/api/index.test.ts
+index 67e26f3..71b8489 100644
+--- a/tests/plugins/api/index.test.ts
++++ b/tests/plugins/api/index.test.ts
+@@ -247,6 +247,46 @@ describe("MusicAssistantApi error handling", () => {
+     await expect(request).resolves.toEqual([]);
+   });
+
++  it("ranks all time by the iTunes Sync lifetime play counts", async () => {
++    const request = api.getTopItems(MediaType.TRACK, "all_time", 10);
++
++    expect(transport.lastCommand.command).toBe("itunes_sync/top_items");
++    expect(transport.lastCommand.args).toEqual({
++      media_type: MediaType.TRACK,
++      limit: 10,
++    });
++    const lifetime = [{ item: { name: "Style" }, play_count: 135 }];
++    transport.receive({
++      message_id: transport.lastCommand.message_id!,
++      result: lifetime,
++      partial: false,
++    });
++    await expect(request).resolves.toEqual(lifetime);
++  });
++
++  it("falls back to the play history when iTunes Sync is not loaded", async () => {
++    const request = api.getTopItems(MediaType.ALBUM, "all_time");
++
++    transport.receive(
++      createErrorResult(transport.lastCommand, "Unknown command"),
++    );
++    await vi.waitFor(() =>
++      expect(transport.lastCommand.command).toBe("statistics/top_items"),
++    );
++    transport.receive({
++      message_id: transport.lastCommand.message_id!,
++      result: [],
++      partial: false,
++    });
++    await expect(request).resolves.toEqual([]);
++    expect(mockToastError).not.toHaveBeenCalled();
++  });
++
++  it("keeps other periods on the play history", () => {
++    void api.getTopItems(MediaType.TRACK, "week");
++    expect(transport.lastCommand.command).toBe("statistics/top_items");
++  });
++
+   it("caches sort options per listing until disconnect", async () => {
+     const firstRequest = api.getSortOptions(ListingType.LIBRARY_GENRES);
+     const concurrentRequest = api.getSortOptions(ListingType.LIBRARY_GENRES);

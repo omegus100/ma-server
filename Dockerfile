@@ -91,6 +91,11 @@ RUN uv pip install \
     --no-cache \
     "music-assistant@dist/music_assistant-${MASS_VERSION}-py3-none-any.whl"
 
+# fork: a patched frontend in dist/ replaces the released one
+RUN if ls dist/music_assistant_frontend-*.whl > /dev/null 2>&1; then \
+        uv pip install --no-cache --no-deps --force-reinstall dist/music_assistant_frontend-*.whl; \
+    fi
+
 COPY --from=cliairplay /cliairplay /tmp/cliairplay
 RUN SITE_PACKAGES="$("$VIRTUAL_ENV/bin/python" -c \
         'import sysconfig; print(sysconfig.get_path("purelib"))')" \

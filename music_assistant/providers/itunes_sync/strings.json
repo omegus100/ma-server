@@ -12,14 +12,6 @@
         "two_way": "Two-way"
       }
     },
-    "sync_interval": {
-      "label": "Sync interval (minutes)",
-      "description": "How often to sync with the iTunes library."
-    },
-    "itunes_timezone": {
-      "label": "iTunes time zone",
-      "description": "The time zone of the computer that runs iTunes. iTunes stores its dates in local time."
-    },
     "sync_now": {
       "label": "Sync now",
       "description": "Sync with the iTunes library right away."

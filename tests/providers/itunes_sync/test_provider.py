@@ -10,11 +10,12 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS, DB_TABLE_TRACKS
 from music_assistant.providers.itunes_sync import (
     BACKUP_FOLDER_NAME,
     CONF_ITL_PATH,
-    CONF_ITUNES_TIMEZONE,
     CONF_SYNC_MODE,
     SYNC_MODE_READ_ONLY,
     SYNC_MODE_TWO_WAY,
@@ -26,6 +27,13 @@ from .itl_builder import FakeTrack, build_library_bytes
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
+
+
+@pytest.fixture(autouse=True)
+def los_angeles_time_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the plugin as if the container's TZ were set to the iTunes computer's zone."""
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+
 
 LOS_ANGELES = ZoneInfo("America/Los_Angeles")
 ITUNES_ROOT = r"\\homenas\Media\backup\Music"
@@ -94,7 +102,6 @@ def _provider(mass: MusicAssistant, itl_path: pathlib.Path, mode: str) -> ITunes
     values = {
         CONF_ITL_PATH: str(itl_path),
         CONF_SYNC_MODE: mode,
-        CONF_ITUNES_TIMEZONE: "America/Los_Angeles",
     }
     config = Mock()
     config.instance_id = "itunes_sync--test"

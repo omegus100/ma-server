@@ -11,7 +11,7 @@ added.
   records (`mith`) hold the statistics at fixed offsets; their string records (`mhoh`) hold the
   title, artist, album and file location. Only those fixed-size fields are changed, so the
   layout of the body never moves. Dates are stored as seconds since 1904 in the local time of
-  the computer running iTunes, which is why the time zone is a setting.
+  the computer running iTunes, so the server must run in the same time zone (`TZ`).
 - `sync.py` holds the logic that does not touch files or the database: matching tracks and
   combining counts.
 - `__init__.py` is the plugin: it reads both sides, applies `sync.py` and writes the results.
@@ -45,6 +45,11 @@ iTunes keeps the library in memory while it runs and saves it on exit, which can
 write made in between. The stored state keeps the iTunes count from before each write, so the
 next sync recognises that case, counts only the plays iTunes added since and writes the total
 again.
+
+## Schedule
+
+The sync is a scheduled task of the tasks controller: two minutes after startup, then every
+hour, and whenever the Sync now button is pressed.
 
 ## State
 

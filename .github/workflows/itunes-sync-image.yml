@@ -24,6 +24,8 @@ concurrency:
 
 env:
   MASS_VERSION: "2.11.1.post1"
+  # the frontend release the 2.11.1 server ships, patched with frontend-patches/
+  FRONTEND_VERSION: "2.17.405.post1"
 
 jobs:
   build:
@@ -58,6 +60,34 @@ jobs:
           python3 -m build --wheel
           ls -l dist
           echo "WHEEL_SHA256=$(sha256sum dist/*.whl | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.8.0
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.x"
+
+      - name: Build patched frontend
+        env:
+          NODE_OPTIONS: --max_old_space_size=6144
+        run: |
+          git clone --depth 1 --branch "$FRONTEND_VERSION" \
+            https://github.com/music-assistant/frontend.git "$RUNNER_TEMP/frontend"
+          cd "$RUNNER_TEMP/frontend"
+          for patch in "$GITHUB_WORKSPACE"/frontend-patches/*.patch; do
+            git apply "$patch"
+          done
+          sed -i "s/^version = \"0.0.0\"/version = \"${FRONTEND_VERSION}+itunessync\"/" pyproject.toml
+          pnpm install --frozen-lockfile
+          pnpm test:run
+          pnpm build
+          python3 -m build --wheel
+          cp dist/*.whl "$GITHUB_WORKSPACE/dist/"
+          ls -l "$GITHUB_WORKSPACE/dist"
 
       - name: Set up QEMU
         if: contains(inputs.platforms, 'arm64')
